@@ -1,0 +1,64 @@
+#auth log monitor: reads a log, detects suspicious events, writes a report.
+
+import re
+import sys
+from collections import Counter
+
+LOG_FILE = sys.argv[1] if len(sys.argv) > 1 else "sample_auth.log"
+REPORT_FILE = "alert_report.txt"
+BRUTE_FORCE_LIMIT = 5  # this many failures from one IP = brute force
+
+# ---- Step 1: turn raw log lines into structured data ----
+line_pattern = re.compile(r"^(\w{3}\s+\d+ [\d:]+) \S+ (\S+?)(?:\[\d+\])?: (.*)$")
+events = []
+with open(LOG_FILE) as f:
+    for line in f:
+        match = line_pattern.match(line)
+        if match:
+            time, service, message = match.groups()
+            events.append({"time": time, "service": service, "message": message})
+
+# ---- Step 2: detect suspicious activity ----
+alerts = []  # each alert is (severity, time, description)
+failures_per_ip = Counter()
+
+for e in events:
+    msg = e["message"]
+
+    failed = re.search(r"Failed password for (?:invalid user )?(\S+) from (\S+)", msg)
+    accepted_root = re.search(r"Accepted \S+ for root from (\S+)", msg)
+    new_user = re.search(r"new user: name=([^,]+)", msg)
+
+    if failed:
+        user, ip = failed.groups()
+        failures_per_ip[ip] += 1
+        if user == "root":
+            alerts.append(("MEDIUM", e["time"], f"Root login attempt from {ip}"))
+        else:
+            alerts.append(("LOW", e["time"], f"Failed login for '{user}' from {ip}"))
+    elif "FAILED SU (to root)" in msg:
+        alerts.append(("MEDIUM", e["time"], "Failed attempt to switch to root (su)"))
+    elif accepted_root:
+        alerts.append(("HIGH", e["time"], f"Successful root login from {accepted_root[1]}"))
+    elif e["service"] == "useradd" and new_user:
+        alerts.append(("MEDIUM", e["time"], f"New user account created: '{new_user[1]}'"))
+
+for ip, count in failures_per_ip.items():
+    if count >= BRUTE_FORCE_LIMIT:
+        alerts.append(("HIGH", "-", f"Brute force: {count} failed logins from {ip}"))
+
+# ---- Step 3: write the report (highest severity first) ----
+order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+alerts.sort(key=lambda a: order[a[0]])
+counts = Counter(a[0] for a in alerts)
+
+with open(REPORT_FILE, "w") as report:
+    report.write(f"ALERT REPORT for {LOG_FILE}\n")
+    report.write(f"HIGH: {counts['HIGH']}  MEDIUM: {counts['MEDIUM']}  LOW: {counts['LOW']}\n")
+    report.write("-" * 60 + "\n")
+    for severity, time, description in alerts:
+        report.write(f"[{severity}] {time}  {description}\n")
+
+print(f"Scanned {len(events)} events -> {len(alerts)} alerts "
+      f"(HIGH {counts['HIGH']}, MEDIUM {counts['MEDIUM']}, LOW {counts['LOW']})")
+print(f"Report saved to {REPORT_FILE}")
